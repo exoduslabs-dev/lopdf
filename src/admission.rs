@@ -74,8 +74,9 @@ pub struct Admission {
     members: Vec<Member>,
 }
 impl Admission {
-    /// Strict experimental admission. Only unencrypted streams with no filter or a
-    /// direct FlateDecode filter and no predictor other than 1 are supported.
+    /// Strict experimental admission. Cross-reference and selected object
+    /// streams must be unfiltered or use direct FlateDecode with no predictor
+    /// or a PNG predictor.
     pub fn load(source: &[u8], max_decompressed_size: usize) -> Result<Self> {
         if source.len() > 256 * 1024 * 1024 || !source.starts_with(b"%PDF-") {
             return Err(Error::Unimplemented("admission source bounds or header prefix"));
@@ -191,6 +192,12 @@ fn unsupported() -> Error {
     Error::Unimplemented("unsupported admission decoder provenance")
 }
 pub(crate) fn check_decoder(stream: &Stream) -> Result<()> {
+    decoder_png_dimensions(stream).map(|_| ())
+}
+
+// ISO 32000-2 §7.4.4.4. A PNG predictor's actual filter is selected
+// by each row's tag byte. Validate dimensions before using the shared decoder.
+fn decoder_png_dimensions(stream: &Stream) -> Result<Option<(usize, usize)>> {
     let dict = &stream.dict;
     if !matches!(dict.get(b"Length"), Ok(Object::Integer(n)) if usize::try_from(*n).ok() == Some(stream.content.len()))
     {
@@ -206,17 +213,37 @@ pub(crate) fn check_decoder(stream: &Stream) -> Result<()> {
     let filter = dict.get(b"Filter").ok();
     let params = dict.get(b"DecodeParms").ok();
     match filter {
-        None if params.is_none() => Ok(()),
+        None if params.is_none() => Ok(None),
         Some(Object::Name(name)) if name == b"FlateDecode" => match params {
-            None | Some(Object::Null) => Ok(()),
+            None | Some(Object::Null) => Ok(None),
             Some(Object::Dictionary(p)) if p.len() <= 1024 && !p.has_duplicate_source_keys() => {
-                if p.iter().any(|(key, _)| key.as_slice() != b"Predictor") {
+                let integer = |key: &[u8], default| match p.get(key) {
+                    Err(_) => Some(default),
+                    Ok(Object::Integer(value)) => usize::try_from(*value).ok().filter(|&n| n > 0),
+                    _ => None,
+                };
+                let predictor = integer(b"Predictor", 1).ok_or_else(unsupported)?;
+                if predictor == 1 && p.iter().all(|(key, _)| key.as_slice() == b"Predictor") {
+                    return Ok(None);
+                }
+                if !(10..=15).contains(&predictor)
+                    || !p.iter().all(|(key, _)| {
+                        matches!(
+                            key.as_slice(),
+                            b"Predictor" | b"Columns" | b"Colors" | b"BitsPerComponent"
+                        )
+                    })
+                {
                     return Err(unsupported());
                 }
-                match p.get(b"Predictor") {
-                    Err(_) | Ok(Object::Integer(1)) => Ok(()),
-                    _ => Err(unsupported()),
-                }
+                let columns = integer(b"Columns", 1).ok_or_else(unsupported)?;
+                let colors = integer(b"Colors", 1).ok_or_else(unsupported)?;
+                let bits = integer(b"BitsPerComponent", 8)
+                    .filter(|bits| matches!(bits, 1 | 2 | 4 | 8 | 16))
+                    .ok_or_else(unsupported)?;
+                let pixel_bits = colors.checked_mul(bits).ok_or_else(unsupported)?;
+                let row_bits = pixel_bits.checked_mul(columns).ok_or_else(unsupported)?;
+                Ok(Some((pixel_bits.div_ceil(8), row_bits.div_ceil(8))))
             }
             _ => Err(unsupported()),
         },
@@ -226,7 +253,7 @@ pub(crate) fn check_decoder(stream: &Stream) -> Result<()> {
 // Admission accepts only a complete zlib stream, including its checksum, with
 // no unconsumed encoded bytes. The ordinary decoder deliberately remains lenient.
 pub(crate) fn decode_content(stream: &Stream, limit: Option<usize>) -> Result<Vec<u8>> {
-    check_decoder(stream)?;
+    let png_dimensions = decoder_png_dimensions(stream)?;
     let limit = limit.ok_or_else(unsupported)?;
     if !stream.dict.has(b"Filter") {
         if stream.content.len() > limit {
@@ -252,6 +279,15 @@ pub(crate) fn decode_content(stream: &Stream, limit: Option<usize>) -> Result<Ve
         if status == flate2::Status::StreamEnd {
             if decoder.total_in() != stream.content.len() as u64 {
                 return Err(Error::InvalidStream("trailing admission Flate bytes".into()));
+            }
+            if let Some((bytes_per_pixel, row_bytes)) = png_dimensions
+                && !output.is_empty()
+            {
+                let stride = row_bytes.checked_add(1).ok_or_else(unsupported)?;
+                if !output.len().is_multiple_of(stride) {
+                    return Err(Error::InvalidStream("incomplete admission PNG predictor row".into()));
+                }
+                return Ok(crate::filters::png::decode_frame(&output, bytes_per_pixel, row_bytes)?);
             }
             return Ok(output);
         }
@@ -331,6 +367,38 @@ mod decoder_tests {
         dict.set("Filter", "FlateDecode");
         Stream::new(dict, data)
     }
+    #[test]
+    fn strict_png_predictor_uses_each_rows_filter_and_rejects_invalid_framing() {
+        let predicted = |data: &[u8]| {
+            let mut stream = stream(encoded(data));
+            stream.dict.set(
+                "DecodeParms",
+                crate::dictionary! {
+                    "Predictor" => 12, "Columns" => 3
+                },
+            );
+            stream
+        };
+        // Use None, Up and Sub under one declared PNG predictor.
+        let body = [0, 3, 4, 5, 2, 255, 1, 3, 1, 5, 255, 1];
+        assert_eq!(
+            decode_content(&predicted(&body), Some(body.len())).unwrap(),
+            [3, 4, 5, 2, 5, 8, 5, 4, 5]
+        );
+        assert!(decode_content(&predicted(&body), Some(body.len() - 1)).is_err());
+        assert!(decode_content(&predicted(&body[..body.len() - 1]), Some(body.len())).is_err());
+        assert!(decode_content(&predicted(&[9, 3, 4, 5]), Some(4)).is_err());
+
+        let mut huge = predicted(&body);
+        huge.dict
+            .get_mut(b"DecodeParms")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Columns", i64::MAX);
+        assert!(decode_content(&huge, Some(body.len())).is_err());
+    }
+
     #[test]
     fn strict_flate_completion_and_limits() {
         for size in [0, 1, 8191, 8192, 8193, 32769] {
