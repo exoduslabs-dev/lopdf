@@ -602,10 +602,7 @@ impl Reader<'_> {
 
         let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
 
-        let (xref, trailer) = self.resolve_authoritative_xref_and_trailer(&version)?;
-
-        self.set_reference_table(xref);
-        self.document.trailer = trailer.clone();
+        self.load_authoritative_xref_and_trailer(&version)?;
         let encrypted = self.document.trailer.get(b"Encrypt").is_ok();
         // For encrypted PDFs, set up decryption so the Info dictionary can be
         // read. If the document is protected by a password we cannot supply,
@@ -796,13 +793,11 @@ impl Reader<'_> {
             self.document.binary_mark = binary_mark;
         }
 
-        let (xref, trailer) = self.resolve_authoritative_xref_and_trailer(&version)?;
+        self.load_authoritative_xref_and_trailer(&version)?;
 
         self.document.version = version;
         // Trailer capacity does not reserve object numbers for allocation.
-        self.document.max_id = xref.max_id();
-        self.document.trailer = trailer;
-        self.set_reference_table(xref);
+        self.document.max_id = self.document.reference_table.max_id();
 
         // Check if encrypted
         let is_encrypted = self.document.trailer.get(b"Encrypt").is_ok();
@@ -1407,22 +1402,75 @@ impl Reader<'_> {
     /// when only one revision is apparent: an xref may free a physically present
     /// object or authorize a different generation or compressed member.
     /// Only recovery that resolves actual xref sections is supported.
-    fn resolve_authoritative_xref_and_trailer(&mut self, header_version: &str) -> Result<(Xref, Dictionary)> {
-        self.resolve_xref_and_trailer(header_version).map_err(|err| match err {
-            // Preserve strict-mode diagnostics and established topology errors.
-            Error::Xref(XrefError::PrevStart | XrefError::StreamStart | XrefError::AmbiguousStart) => err,
-            // Resource/decoder failures already require explicit failure.
-            Error::Decompress(_) => err,
-            err if self.strict => err,
-            source => Error::ReconstructionAuthority {
-                source: Box::new(source),
-            },
-        })
+    fn load_authoritative_xref_and_trailer(&mut self, header_version: &str) -> Result<()> {
+        let (xref, trailer, needs_catalog_pdf2) =
+            self.resolve_xref_and_trailer(header_version).map_err(|err| match err {
+                // Preserve strict-mode diagnostics and established topology errors.
+                Error::Xref(XrefError::PrevStart | XrefError::StreamStart | XrefError::AmbiguousStart) => err,
+                // Resource/decoder failures already require explicit failure.
+                Error::Decompress(_) => err,
+                err if self.strict => err,
+                source => Error::ReconstructionAuthority {
+                    source: Box::new(source),
+                },
+            })?;
+        self.set_reference_table(xref);
+        self.document.trailer = trailer;
+        if needs_catalog_pdf2 && !self.catalog_declares_pdf2() {
+            if self.strict {
+                return Err(Error::Xref(XrefError::StreamStart));
+            }
+            warn!("First cross-reference section contains /XRefStm without /Prev; accepting in lenient mode");
+        }
+        Ok(())
+    }
+
+    fn is_pdf2_or_later(version: &[u8]) -> bool {
+        std::str::from_utf8(version)
+            .ok()
+            .and_then(|version| version.split_once('.'))
+            .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
+            .is_some_and(|version| version >= (2, 0))
+    }
+
+    fn catalog_declares_pdf2(&self) -> bool {
+        // The authoritative trailer and selected xref are installed before
+        // consulting the Catalog, and before any caller filter may replace it.
+        let trailer = &self.document.trailer;
+        let Ok(root) = trailer.get(b"Root").and_then(Object::as_reference) else {
+            return false;
+        };
+        if trailer.has_duplicate_source_keys() || self.get_offset(root).is_err() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let Ok(Object::Dictionary(catalog)) = self.get_object(root, &mut seen) else {
+            return false;
+        };
+        if !catalog.has_type(b"Catalog") || catalog.has_duplicate_source_keys() {
+            return false;
+        }
+        let Ok(mut version) = catalog.get(b"Version").cloned() else {
+            return false;
+        };
+        for _ in 0..MAX_NESTING_DEPTH {
+            match version {
+                Object::Name(name) => return Self::is_pdf2_or_later(&name),
+                Object::Reference(id) => {
+                    let Ok(value) = self.get_object(id, &mut seen) else {
+                        return false;
+                    };
+                    version = value;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Resolve the cross-reference table/stream and trailer, including the
     /// `/Prev` chain, and record the resolved start offset on the document.
-    fn resolve_xref_and_trailer(&mut self, header_version: &str) -> Result<(Xref, Dictionary)> {
+    fn resolve_xref_and_trailer(&mut self, header_version: &str) -> Result<(Xref, Dictionary, bool)> {
         let xref_start = Self::get_xref_start(self.buffer)?;
         if xref_start > self.buffer.len() {
             return Err(Error::Xref(XrefError::Start));
@@ -1457,10 +1505,7 @@ impl Reader<'_> {
         // Some authoritative section must end at the final footer. In a fresh
         // linearized file this is the main section, not the entry section.
         // Use parsed ends so marker bytes in values cannot establish authority.
-        let final_eof =
-            Self::search_substring(self.buffer, b"%%EOF", 0).ok_or(Error::Xref(XrefError::AmbiguousStart))?;
-        let final_start = Self::search_substring(&self.buffer[..final_eof], b"startxref", final_eof.saturating_sub(25))
-            .ok_or(Error::Xref(XrefError::AmbiguousStart))?;
+        let (final_start, _) = Self::xref_footer_offsets(self.buffer).ok_or(Error::Xref(XrefError::AmbiguousStart))?;
         let mut terminal_reached = self.buffer.len() - remaining.len() == final_start;
 
         // Newest revision first: an effective entry, including a free entry,
@@ -1469,24 +1514,25 @@ impl Reader<'_> {
         let mut revision_trailer = trailer.clone();
         let mut revision_type = xref.cross_reference_type;
         let mut current = xref_start;
+        let mut newer = None;
+        let pdf2_header = Self::is_pdf2_or_later(header_version.as_bytes());
+        let mut needs_catalog_pdf2 = false;
         loop {
             if let Ok(value) = revision_trailer.get(b"XRefStm") {
                 if !matches!(revision_type, XrefType::CrossReferenceTable) {
                     return Err(Error::Xref(XrefError::StreamStart));
                 }
-                // ISO 32000-1:2008 7.5.8.4 prohibited /XRefStm in the main section;
-                // ISO 32000-2 removed that prohibition. Before xref resolution, only
-                // the header version is available. Catalog /Version may raise the
-                // effective version, but needs resolved xref state and is outside this check.
-                let pdf_2_or_later = header_version
-                    .split_once('.')
-                    .and_then(|(major, minor)| Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?)))
-                    .is_some_and(|version| version >= (2, 0));
-                if !revision_trailer.has(b"Prev") && !pdf_2_or_later {
+                // ISO 32000-2 lifted the base-hybrid restriction of
+                // ISO 32000-1 §7.5.8.4. Table 29 allows the active Catalog
+                // to raise the version, so check it after selecting the xref.
+                if !revision_trailer.has(b"Prev") && !pdf2_header {
                     if self.strict {
-                        return Err(Error::Xref(XrefError::StreamStart));
+                        needs_catalog_pdf2 = true;
+                    } else {
+                        warn!(
+                            "First cross-reference section contains /XRefStm without /Prev; accepting in lenient mode"
+                        );
                     }
-                    warn!("First cross-reference section contains /XRefStm without /Prev; accepting in lenient mode");
                 }
                 let offset = value
                     .as_i64()
@@ -1538,7 +1584,6 @@ impl Reader<'_> {
                     return Err(Error::Xref(XrefError::PrevStart));
                 }
             }
-            let entry_only = current == xref_start && already_seen.len() == 1;
             if !already_seen.insert(offset) {
                 return Err(Error::Xref(XrefError::PrevStart));
             }
@@ -1552,15 +1597,27 @@ impl Reader<'_> {
                     }
                     _ => Error::Xref(XrefError::PrevStart),
                 })?;
-            let terminal = self.buffer.len() - remaining.len() == final_start;
+            let previous_end = self.buffer.len() - remaining.len();
+            let terminal = previous_end == final_start;
             if offset >= current {
-                let fresh_linearized = entry_only
-                    && !terminal_reached
-                    && terminal
-                    && !previous_trailer.has(b"Prev")
-                    && !previous_trailer.has(b"XRefStm")
-                    && self.has_fresh_linearization_dictionary(xref_start);
-                if !fresh_linearized {
+                if previous_trailer.has(b"Prev")
+                    || previous_trailer.has(b"XRefStm")
+                    || revision_trailer.has(b"XRefStm")
+                    || !self.is_linearized_base(current, previous_end, newer)
+                {
+                    return Err(Error::Xref(XrefError::PrevStart));
+                }
+            } else if self.strict
+                && !previous_trailer
+                    .get(b"Prev")
+                    .and_then(Object::as_i64)
+                    .is_ok_and(|prev| usize::try_from(prev).is_ok_and(|prev| prev > offset))
+            {
+                // An ordinary older revision has its own footer at the end
+                // of the selected section. A linearized first-page section
+                // is checked against the base footer on its forward edge.
+                let footer = self.buffer.get(previous_end..current).and_then(parser::xref_start);
+                if footer != i64::try_from(offset).ok() {
                     return Err(Error::Xref(XrefError::PrevStart));
                 }
             }
@@ -1577,6 +1634,7 @@ impl Reader<'_> {
             revision_type = previous.cross_reference_type;
             xref.merge(previous);
             revision_trailer = previous_trailer;
+            newer = Some(current);
             current = offset;
         }
         if !terminal_reached {
@@ -1588,13 +1646,38 @@ impl Reader<'_> {
         xref.entries.retain(|&id, _| id < size_bound);
         xref.size = size_bound;
 
-        Ok((xref, trailer))
+        Ok((xref, trailer, needs_catalog_pdf2))
     }
 
-    /// Prove the first body object is a complete linearization dictionary.
-    /// /L excludes appended updates; supporting those needs a stronger topology
-    /// proof. /T is checked only for its required type, never used as authority.
-    fn has_fresh_linearization_dictionary(&self, entry: usize) -> bool {
+    /// A linearized base is the only permitted forward /Prev edge. For an
+    /// updated file, /L identifies the original extent (ISO 32000-2 Annex
+    /// F.2.2/G.7). Its actual footer must follow the parsed main section and
+    /// point to the selected first-page section. Hints supply no xref entries.
+    fn is_linearized_base(&self, entry: usize, main_end: usize, newer: Option<usize>) -> bool {
+        let Some(length) = self.linearization_base_length(entry) else {
+            return false;
+        };
+        let extent_matches = match newer {
+            None => length == self.buffer.len(),
+            Some(newer) => length <= newer,
+        };
+        if !extent_matches {
+            return false;
+        }
+        let Some(base) = self.buffer.get(..length) else {
+            return false;
+        };
+        let Some((footer, eof)) = Self::xref_footer_offsets(base) else {
+            return false;
+        };
+        footer == main_end
+            && parser::xref_start(&base[footer..]) == i64::try_from(entry).ok()
+            && base[eof + b"%%EOF".len()..].iter().all(u8::is_ascii_whitespace)
+    }
+
+    /// Read the original extent from the complete first body object. /T is
+    /// checked for its required type and supplies no cross-reference authority.
+    fn linearization_base_length(&self, entry: usize) -> Option<usize> {
         fn skip_space(mut input: &[u8]) -> &[u8] {
             loop {
                 input = input.trim_ascii_start();
@@ -1609,19 +1692,19 @@ impl Reader<'_> {
         }
         let input = skip_space(&self.buffer[..self.buffer.len().min(1024).min(entry)]);
         if !matches!(Self::parse_object_header(input), Some((1.., 0))) {
-            return false;
+            return None;
         }
         let Some(header_end) = input.windows(3).position(|w| w == b"obj") else {
-            return false;
+            return None;
         };
         let Ok((remaining, dict)) = parser::dictionary(skip_space(&input[header_end + 3..])) else {
-            return false;
+            return None;
         };
         let Some(tail) = skip_space(remaining).strip_prefix(b"endobj") else {
-            return false;
+            return None;
         };
         if !tail.is_empty() && !tail[0].is_ascii_whitespace() && tail[0] != b'%' {
-            return false;
+            return None;
         }
         let integer = |key: &[u8]| dict.get(key).ok().and_then(|v| v.as_i64().ok());
         let version = dict.get(b"Linearized").ok().and_then(|v| v.as_float().ok());
@@ -1630,13 +1713,16 @@ impl Reader<'_> {
             .ok()
             .and_then(|v| v.as_array().ok())
             .is_some_and(|h| matches!(h.len(), 2 | 4) && h.iter().all(|v| v.as_i64().is_ok_and(|v| v >= 0)));
-        version == Some(1.0)
-            && integer(b"L").and_then(|v| usize::try_from(v).ok()) == Some(self.buffer.len())
-            && integer(b"O").is_some_and(|v| v > 0)
-            && integer(b"E").is_some_and(|v| v > 0)
-            && integer(b"N").is_some_and(|v| v > 0)
-            && integer(b"T").is_some_and(|v| v >= 0)
-            && hints_valid
+        if version != Some(1.0)
+            || !integer(b"O").is_some_and(|v| v > 0)
+            || !integer(b"E").is_some_and(|v| v > 0)
+            || !integer(b"N").is_some_and(|v| v > 0)
+            || !integer(b"T").is_some_and(|v| v >= 0)
+            || !hints_valid
+        {
+            return None;
+        }
+        usize::try_from(integer(b"L")?).ok()
     }
 
     /// Parse an `N G obj` header; the byte after `obj` must end the token.
@@ -1759,21 +1845,17 @@ impl Reader<'_> {
     }
 
     fn get_xref_start(buffer: &[u8]) -> Result<usize> {
-        let seek_pos = buffer.len() - cmp::min(buffer.len(), 512);
-        Self::search_substring(buffer, b"%%EOF", seek_pos)
-            .filter(|&eof_pos| eof_pos > 25)
-            .and_then(|eof_pos| Self::search_substring(&buffer[..eof_pos], b"startxref", eof_pos - 25))
+        let (footer, _) = Self::xref_footer_offsets(buffer).ok_or(Error::Xref(XrefError::Start))?;
+        parser::xref_start(&buffer[footer..])
+            .and_then(|offset| usize::try_from(offset).ok())
             .ok_or(Error::Xref(XrefError::Start))
-            .and_then(|xref_pos| {
-                if xref_pos <= buffer.len() {
-                    match parser::xref_start(&buffer[xref_pos..]) {
-                        Some(startxref) => Ok(startxref as usize),
-                        None => Err(Error::Xref(XrefError::Start)),
-                    }
-                } else {
-                    Err(Error::Xref(XrefError::Start))
-                }
-            })
+    }
+
+    fn xref_footer_offsets(buffer: &[u8]) -> Option<(usize, usize)> {
+        let seek_pos = buffer.len() - cmp::min(buffer.len(), 512);
+        let eof = Self::search_substring(buffer, b"%%EOF", seek_pos).filter(|&pos| pos > 25)?;
+        let footer = Self::search_substring(&buffer[..eof], b"startxref", eof - 25)?;
+        Some((footer, eof))
     }
 
     fn search_substring(buffer: &[u8], pattern: &[u8], start_pos: usize) -> Option<usize> {

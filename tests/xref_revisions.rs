@@ -588,8 +588,17 @@ fn updated_hybrid_preserves_main_section_precedence() {
 }
 
 fn first_revision_hybrid(version: &str, target: &str) -> (Vec<u8>, usize) {
+    first_revision_hybrid_with_catalog(version, target, "")
+}
+
+fn first_revision_hybrid_with_catalog(version: &str, target: &str, catalog_fields: &str) -> (Vec<u8>, usize) {
     let mut bytes = format!("%PDF-{version}\n").into_bytes();
-    let catalog = object(&mut bytes, 1, 0, "<< /Type /Catalog /Pages 2 0 R >>");
+    let catalog = object(
+        &mut bytes,
+        1,
+        0,
+        &format!("<< /Type /Catalog /Pages 2 0 R {catalog_fields} >>"),
+    );
     let pages = object(&mut bytes, 2, 0, "<< /Type /Pages /Kids [] /Count 0 >>");
     let info = object(&mut bytes, 5, 0, "<< /Title (supplement value) >>");
     let supplement = bytes.len();
@@ -668,6 +677,47 @@ fn first_revision_hybrid_is_rejected_in_strict_mode() {
             },
         )
         .unwrap_err(),
+    );
+}
+
+#[test]
+fn active_catalog_controls_base_hybrid_effective_version() {
+    let strict = lopdf::LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let (mut bytes, info) = first_revision_hybrid_with_catalog("1.7", "valid", "/Version /2.0");
+    let admitted = lopdf::Admission::load(&bytes, 4 * 1024 * 1024).unwrap();
+    assert!(matches!(
+        admitted.document().reference_table.get(5),
+        Some(XrefEntry::Normal { offset, generation: 0 }) if *offset as usize == info
+    ));
+    Document::load_mem_with_options(&bytes, strict.clone()).unwrap();
+
+    let (mut upgraded, _) = first_revision_hybrid("1.7", "valid");
+    for (source, version) in [(&mut bytes, "1.7"), (&mut upgraded, "2.0")] {
+        let previous = Document::load_mem(source).unwrap().xref_start;
+        let catalog = object(
+            source,
+            1,
+            0,
+            &format!("<< /Type /Catalog /Pages 2 0 R /Version /{version} >>"),
+        );
+        let current = source.len();
+        source.extend_from_slice(
+            format!(
+                "xref\n1 1\n{}\ntrailer\n<< /Size 9 /Root 1 0 R /Prev {previous} >>\nstartxref\n{current}\n%%EOF\n",
+                normal(catalog, 0),
+            )
+            .as_bytes(),
+        );
+    }
+    assert_stream_start(Document::load_mem_with_options(&bytes, strict.clone()).unwrap_err());
+    assert!(
+        Document::load_mem_with_options(&upgraded, strict)
+            .unwrap()
+            .get_object((5, 0))
+            .is_ok()
     );
 }
 
@@ -1409,6 +1459,56 @@ fn fresh_linearized_classic_and_stream_load() {
 }
 
 #[test]
+fn updated_linearized_base_keeps_latest_replacement_and_free_entries() {
+    for stream in [false, true] {
+        let strict = lopdf::LoadOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let mut bytes = fresh_linearized(stream, "", false);
+        let previous = Document::load_mem(&bytes).unwrap().xref_start;
+        let updated = object(&mut bytes, 5, 0, "(active update)");
+        let previous = section(&mut bytes, &normal(updated, 0), &format!("/Prev {previous}"));
+        let doc = Document::load_mem_with_options(&bytes, strict.clone()).unwrap();
+        assert_eq!(doc.get_object((5, 0)).unwrap().as_str().unwrap(), b"active update");
+
+        section(&mut bytes, "0000000000 00001 f ", &format!("/Prev {previous}"));
+        let doc = Document::load_mem_with_options(&bytes, strict).unwrap();
+        assert!(matches!(doc.reference_table.get(5), Some(XrefEntry::Free { .. })));
+        assert!(doc.objects.get(&(5, 0)).is_none());
+        assert!(doc.get_object((5, 0)).is_err());
+    }
+}
+
+#[test]
+fn strict_previous_revision_requires_its_local_footer() {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let old = object(&mut bytes, 5, 0, "(older value)");
+    let previous = section(&mut bytes, &normal(old, 0), "");
+    let footer = bytes.windows(9).rposition(|w| w == b"startxref").unwrap();
+    bytes.truncate(footer);
+    let new = object(&mut bytes, 5, 0, "(latest value)");
+    section(&mut bytes, &normal(new, 0), &format!("/Prev {previous}"));
+    let strict = lopdf::LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Document::load_mem_with_options(&bytes, strict),
+        Err(lopdf::Error::Xref(ref err)) if format!("{err:?}") == "PrevStart"
+    ));
+    assert_eq!(
+        Document::load_mem(&bytes)
+            .unwrap()
+            .get_object((5, 0))
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        b"latest value"
+    );
+}
+
+#[test]
 fn fresh_linearized_encrypted_fixture_loads_including_strict() {
     for strict in [false, true] {
         let doc = Document::load_mem_with_options(
@@ -1438,7 +1538,7 @@ fn fresh_linearized_forward_target_must_be_terminal_and_without_links() {
 fn fresh_linearized_requires_exact_length_and_first_complete_dictionary() {
     for stream in [false, true] {
         let original = fresh_linearized(stream, "", false);
-        for mutation in 0..7 {
+        for mutation in 0..6 {
             let mut bytes = original.clone();
             match mutation {
                 0 => {
@@ -1463,10 +1563,6 @@ fn fresh_linearized_requires_exact_length_and_first_complete_dictionary() {
                 5 => {
                     bytes.splice(9..9, std::iter::repeat_n(b' ', 1024));
                     refresh_linearized_length(&mut bytes);
-                }
-                6 => {
-                    let previous = Document::load_mem(&bytes).unwrap().xref_start;
-                    section(&mut bytes, "0000000000 00001 f ", &format!("/Prev {previous}"));
                 }
                 _ => unreachable!(),
             }
